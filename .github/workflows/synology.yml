@@ -1,0 +1,137 @@
+name: synology
+
+# Fork-only workflow: tests the synology build tag and builds the release
+# binaries for Synology DSM. A tag vX.Y.Z-syno.N creates a draft release.
+
+on:
+  push:
+    branches:
+      - synology
+      - 'synology-*'
+    tags:
+      - 'v*-syno.*'
+  pull_request:
+    branches:
+      - synology
+      - 'synology-*'
+
+permissions:
+  contents: read
+
+env:
+  GOPROXY: https://proxy.golang.org
+
+jobs:
+  test:
+    name: test (tags ${{ matrix.tags || 'none' }})
+    strategy:
+      matrix:
+        tags: ['', 'synology']
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet -tags "${{ matrix.tags }}" ./...
+
+      - name: Test
+        env:
+          RESTIC_TEST_FUSE: true
+        run: go test -tags "${{ matrix.tags }}" ./...
+
+  lint:
+    name: lint (tags synology)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.14
+          args: --verbose --timeout 5m --build-tags synology
+
+  cross_compile:
+    name: build ${{ matrix.goos }}/${{ matrix.goarch }} (tags ${{ matrix.tags }})
+    strategy:
+      matrix:
+        include:
+          - {goos: linux, goarch: amd64, tags: 'disable_grpc_modules,synology'}
+          - {goos: linux, goarch: arm64, tags: 'disable_grpc_modules,synology'}
+          - {goos: linux, goarch: amd64, tags: disable_grpc_modules}
+          - {goos: linux, goarch: arm64, tags: disable_grpc_modules}
+          - {goos: darwin, goarch: arm64, tags: 'disable_grpc_modules,synology'}
+          - {goos: windows, goarch: amd64, tags: 'disable_grpc_modules,synology'}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Build
+        env:
+          CGO_ENABLED: 0
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: go build -trimpath -ldflags "-s -w" -tags "${{ matrix.tags }}" -o /dev/null ./cmd/restic
+
+  release:
+    name: draft release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, lint, cross_compile]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Check the version in the source
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          grep -q "^const Version = \"${version}\"$" internal/global/global.go || {
+            echo "internal/global/global.go does not set Version to ${version}"
+            exit 1
+          }
+
+      - name: Build
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          mkdir dist
+          for arch in amd64 arm64; do
+            out=dist/restic_${version}_linux_${arch}
+            CGO_ENABLED=0 GOOS=linux GOARCH=${arch} \
+              go build -trimpath -ldflags "-s -w" -tags disable_grpc_modules,synology -o "${out}" ./cmd/restic
+            bzip2 -9 "${out}"
+          done
+          (cd dist && sha256sum restic_* > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* --draft --verify-tag \
+            --title "restic ${GITHUB_REF_NAME#v}" \
+            --notes "restic with Synology DSM ACL support (build tag synology), built from ${GITHUB_SHA}. linux/arm64 is built from Synology's GPL kernel source and has not been tested on hardware."
