@@ -48,11 +48,16 @@ const (
 	TypeSecurityDescriptor GenericAttributeType = "windows.security_descriptor"
 
 	// Generic Attributes for other OS types should be defined here.
+
+	// TypeSynologyArchiveBits is the GenericAttributeType used for storing the ACL group (0x3e0) of the
+	// Synology DSM archive bits of a file or directory. It is only written and restored by builds with
+	// the synology build tag; other builds ignore it.
+	TypeSynologyArchiveBits GenericAttributeType = "synology.archive_bits"
 )
 
 // init is called when the package is initialized. Any new GenericAttributeTypes being created must be added here as well.
 func init() {
-	storeGenericAttributeType(TypeCreationTime, TypeFileAttributes, TypeSecurityDescriptor)
+	storeGenericAttributeType(TypeCreationTime, TypeFileAttributes, TypeSecurityDescriptor, TypeSynologyArchiveBits)
 }
 
 // genericAttributesForOS maintains a map of known genericAttributesForOS to the OSType
