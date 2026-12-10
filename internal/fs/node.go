@@ -24,6 +24,7 @@ func nodeFromFileInfo(path string, fi *ExtendedFileInfo, ignoreXattrListError bo
 
 	err := nodeFillGenericAttributes(node, path, fi)
 	err = errors.Join(err, nodeFillExtendedAttributes(node, path, ignoreXattrListError, warnf))
+	err = errors.Join(err, nodeFillSynology(node, path, warnf))
 	return node, err
 }
 
@@ -353,6 +354,14 @@ func nodeRestoreMetadata(node *data.Node, path string, warn func(msg string), xa
 			if firsterr == nil {
 				firsterr = errors.WithStack(err)
 			}
+		}
+	}
+
+	// chmod drops the DSM ACL of the path, so it is restored after it.
+	if err := nodeRestoreSynology(node, path, warn, xattrSelectFilter); err != nil {
+		debug.Log("error restoring DSM ACL for %v: %v", path, err)
+		if firsterr == nil {
+			firsterr = errors.WithStack(err)
 		}
 	}
 
