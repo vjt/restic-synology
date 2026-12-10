@@ -134,4 +134,4 @@ jobs:
         run: |
           gh release create "${GITHUB_REF_NAME}" dist/* --draft --verify-tag \
             --title "restic ${GITHUB_REF_NAME#v}" \
-            --notes "restic with Synology DSM ACL support (build tag synology), built from ${GITHUB_SHA}. linux/arm64 is built from Synology's GPL kernel source and has not been tested on hardware."
+            --notes "restic ${GITHUB_REF_NAME#v} for Synology DSM (build tag synology: DSM ACLs restored after chmod), built from ${GITHUB_SHA} with -tags disable_grpc_modules,synology. linux/arm64 uses system call numbers and struct layout from Synology's GPL kernel source and has not been tested on hardware."
