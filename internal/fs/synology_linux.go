@@ -10,10 +10,10 @@ package fs
 // backup and puts the ACL back after the chmod at restore.
 //
 // The mode that stat reports for a path in ACL mode is computed by the kernel
-// from the ACL and is often 000. Backup stores a mode whose owner bits also
-// hold what the ACL allows (synology_acl_linux.go), so that a restore without
-// DSM ACLs gives a tree its owner can use. On DSM the ACL is written after
-// that mode and replaces it.
+// from the ACL and is often 000. Backup stores a mode that says what the ACL
+// allows (synology_acl_linux.go), so that a restore without DSM ACLs gives a
+// tree its owner can use. On DSM the ACL is written after that mode and
+// replaces it.
 //
 // Synology does not document this interface. The calls, the struct layout and
 // the bit values below come from Synology's GPL kernel source
@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -124,6 +125,13 @@ type synoProcessState struct {
 	warnNoKernel  sync.Once
 	warnNoSupport sync.Once
 	warnACLLayout sync.Once
+
+	// handedDown holds, per folder, the folder's own ACL entries that its
+	// child folders list without inherit mode (synoACLHandedDown). Backup
+	// builds the node of a folder before the nodes of what is in it, so a
+	// folder finds its parent here.
+	handedDownMu sync.Mutex
+	handedDown   map[string][]synoACE
 }
 
 var synoState = &synoProcessState{}
@@ -175,24 +183,76 @@ func nodeFillSynology(node *data.Node, path string, warnf func(format string, ar
 	return nil
 }
 
-// fillMode adds to the owner bits of the node what the ACL of path allows to
-// at least one of the principals it names. The group and other bits stay as
-// the kernel computed them, and so does the whole mode when the ACL can not
-// be read: that is what a build without this code stores.
+// fillMode gives the node the mode that says what the ACL of path allows, in
+// place of the one stat reported: see synoACLMode. When the ACL can not be read
+// the mode stays as it is, which is what a build without this code stores.
 func (s *synoProcessState) fillMode(node *data.Node, path string, warnf func(format string, args ...any)) {
-	raw, err := synoSys.getxattr(path, synoACLEffectiveXattr)
-	if err != nil {
-		warnf("can not obtain the DSM ACL of %v, its mode is stored as %04o: %v", path, node.Mode.Perm(), err)
-		return
-	}
-	acl, err := parseSynoACL(raw)
-	if err != nil {
+	acl, err := s.applicableACL(node, path)
+	var layout *synoACLLayoutError
+	switch {
+	case errors.As(err, &layout):
 		s.warnACLLayout.Do(func() {
 			warnf("DSM ACL not understood (first at %v: %v): the mode of paths in ACL mode is stored as the kernel reports it", path, err)
 		})
-		return
+	case err != nil:
+		warnf("can not obtain the DSM ACL of %v, its mode is stored as %04o: %v", path, node.Mode.Perm(), err)
+	default:
+		node.Mode = node.Mode&^os.ModePerm | synoACLMode(acl, node.UID, node.GID)
 	}
-	node.Mode |= os.FileMode(synoACLAnyAccess(acl, node.UID)) << 6
+}
+
+// applicableACL returns the ACL entries the kernel applies to path.
+func (s *synoProcessState) applicableACL(node *data.Node, path string) ([]synoACE, error) {
+	raw, err := synoSys.getxattr(path, synoACLEffectiveXattr)
+	if err != nil {
+		return nil, err
+	}
+	acl, err := parseSynoACL(raw)
+	if err != nil {
+		return nil, err
+	}
+	isDir := node.Type == data.NodeTypeDir
+	if isDir {
+		if own := synoACLHandedDown(acl); len(own) > 0 {
+			s.setHandedDown(path, own)
+		}
+	}
+	return synoACLApplicable(acl, isDir, node.UID, func() ([]synoACE, error) {
+		return s.parentHandedDown(path)
+	})
+}
+
+func (s *synoProcessState) setHandedDown(dir string, own []synoACE) {
+	s.handedDownMu.Lock()
+	defer s.handedDownMu.Unlock()
+	if s.handedDown == nil {
+		s.handedDown = make(map[string][]synoACE)
+	}
+	s.handedDown[dir] = own
+}
+
+// parentHandedDown returns synoACLHandedDown of the folder that holds path:
+// as recorded when the node of that folder was built, else read from it.
+func (s *synoProcessState) parentHandedDown(path string) ([]synoACE, error) {
+	parent := filepath.Dir(path)
+	s.handedDownMu.Lock()
+	own, ok := s.handedDown[parent]
+	s.handedDownMu.Unlock()
+	if ok {
+		return own, nil
+	}
+
+	raw, err := synoSys.getxattr(parent, synoACLXattr)
+	if err != nil {
+		return nil, err
+	}
+	acl, err := parseSynoACL(raw)
+	if err != nil {
+		return nil, err
+	}
+	own = synoACLHandedDown(acl)
+	s.setHandedDown(parent, own)
+	return own, nil
 }
 
 // nodeRestoreSynology puts back the DSM ACL recorded in the node. It must run

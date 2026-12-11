@@ -26,19 +26,21 @@ type fakeSyno struct {
 	// modes holds the permission bits of the path when setxattr or overwrite ran.
 	modes  []os.FileMode
 	xattrs map[string][]byte
-	// acls holds the value of system.syno_acl_inherit per inode.
+	// acls holds the value of system.syno_acl_inherit per inode, owns the
+	// value of system.syno_acl_self as getxattr returns it.
 	acls map[uint64][]byte
+	owns map[uint64][]byte
 	// projected, when set, is the mode DSM computes from the ACL of the test
 	// path and reports while the path is in ACL mode, see overwrite.
 	projected *os.FileMode
 
-	lstatErr, fstatErr, overwriteErr, setxattrErr, getxattrErr error
+	lstatErr, fstatErr, overwriteErr, setxattrErr, getxattrErr, getxattrOwnErr error
 }
 
 func installFakeSyno(t *testing.T) *fakeSyno {
 	t.Helper()
 	f := &fakeSyno{t: t, masks: map[uint64]uint32{}, xattrs: map[string][]byte{},
-		acls: map[uint64][]byte{}}
+		acls: map[uint64][]byte{}, owns: map[uint64][]byte{}}
 	oldSys, oldState := synoSys, synoState
 	synoSys = synoSyscalls{lstat: f.lstat, fstat: f.fstat, overwrite: f.overwrite, setxattr: f.setxattr, getxattr: f.getxattr}
 	synoState = &synoProcessState{}
@@ -100,10 +102,24 @@ func (f *fakeSyno) overwrite(fd int, mask uint32) error {
 
 func (f *fakeSyno) getxattr(path, name string) ([]byte, error) {
 	f.calls = append(f.calls, "getxattr "+name)
+	if name == synoACLXattr {
+		if f.getxattrOwnErr != nil {
+			return nil, f.getxattrOwnErr
+		}
+		own, ok := f.owns[f.lstatInode(path).Ino]
+		if !ok {
+			return nil, unix.ENODATA
+		}
+		return own, nil
+	}
 	if f.getxattrErr != nil {
 		return nil, f.getxattrErr
 	}
 	return f.acls[f.lstatInode(path).Ino], nil
+}
+
+func (f *fakeSyno) setOwnACL(path string, acl string) {
+	f.owns[f.lstatInode(path).Ino] = synoTestACL(f.t, acl)
 }
 
 func (f *fakeSyno) setACL(path string, mask uint32, acl string) {
@@ -444,37 +460,45 @@ func TestSynologyRestoreErrors(t *testing.T) {
 // group allowed to read and write. Neither is the owner: stat reports 000.
 const synoSharedFolderACL = "0100000005000000cf7f0000060000004aee00000000000006000000cf3700000600000049ee0000000000000a000000cf3700000600000031f2000000000000"
 
-// T8: backup stores a usable mode for a path in ACL mode: the owner bits gain
-// what the ACL allows to at least one principal. Nothing else changes, and a
-// path in Linux mode keeps the mode it has.
+// T8: backup stores, for a path in ACL mode, the mode that says what its ACL
+// allows: owner bits for at least one principal, group bits for the owning
+// group, other bits for everyone. The mode stat reported does not count. The
+// file type and the special bits stay, and a path in Linux mode keeps the
+// mode it has.
 func TestSynologyFillMode(t *testing.T) {
 	const (
 		readOnlyACL = "0100000006000000c50100000000000049ee0000000000000a000000c50100000000000031f2000000000000"
 		denyOnlyACL = "0100000005000000cf7f00000000000049ee000000000000"
-		// everyone may traverse, the owner has everything: stat reports 0711
+		// everyone may traverse, the owner has everything
 		homesACL = "0100000005000000cf7f0000060000004aee000000000000120000000100000006000000ffffffff0000000022000000cf7f000006000000ffffffff00000000"
 		// inherited by a file from the shared folder above
 		inheritedACL = "0100000005000000cf7f0000000000004aee00000100000006000000cf3700000000000049ee0000010000000a000000cf3700000000000031f2000001000000"
+		// uid 0 has everything: stat reports rwx for everybody
+		rootACL = "0100000006000000cf7f0000000000000000000000000000"
 	)
 	for _, tc := range []struct {
 		name     string
 		nodeType data.NodeType
 		mask     uint32
 		acl      string
+		gid      uint32
 		mode     os.FileMode // as stat reports it
 		want     os.FileMode
 		getxattr bool
 	}{
-		{"shared folder", data.NodeTypeDir, 0x313, synoSharedFolderACL, os.ModeDir, os.ModeDir | 0o700, true},
-		{"inherited", data.NodeTypeFile, 0x253, inheritedACL, 0, 0o700, true},
-		{"read only", data.NodeTypeFile, 0x313, readOnlyACL, 0, 0o500, true},
-		{"deny only", data.NodeTypeFile, 0x313, denyOnlyACL, 0, 0, true},
-		{"no entries", data.NodeTypeDir, 0x213, "", os.ModeDir, os.ModeDir, true},
-		{"homes", data.NodeTypeDir, 0x313, homesACL, os.ModeDir | 0o711, os.ModeDir | 0o711, true},
-		{"group and other kept", data.NodeTypeFile, 0x253, readOnlyACL, 0o044, 0o544, true},
-		{"special bits kept", data.NodeTypeDir, 0x253, readOnlyACL, os.ModeDir | os.ModeSetgid | os.ModeSticky, os.ModeDir | os.ModeSetgid | os.ModeSticky | 0o500, true},
-		{"linux mode", data.NodeTypeFile, 0x013, synoSharedFolderACL, 0, 0, false},
-		{"linux mode 0640", data.NodeTypeFile, 0x013, "", 0o640, 0o640, false},
+		{"shared folder", data.NodeTypeDir, 0x313, synoSharedFolderACL, 0, os.ModeDir, os.ModeDir | 0o700, true},
+		{"inherited", data.NodeTypeFile, 0x253, inheritedACL, 0, 0, 0o700, true},
+		{"read only", data.NodeTypeFile, 0x313, readOnlyACL, 0, 0, 0o500, true},
+		{"deny only", data.NodeTypeFile, 0x313, denyOnlyACL, 0, 0, 0, true},
+		{"no entries", data.NodeTypeDir, 0x213, "", 0, os.ModeDir, os.ModeDir, true},
+		{"homes", data.NodeTypeDir, 0x313, homesACL, 0, os.ModeDir | 0o711, os.ModeDir | 0o711, true},
+		{"owning group", data.NodeTypeFile, 0x253, readOnlyACL, 62001, 0o550, 0o550, true},
+		{"other group", data.NodeTypeFile, 0x253, readOnlyACL, 62002, 0, 0o500, true},
+		{"reported mode replaced", data.NodeTypeFile, 0x313, rootACL, 100, 0o777, 0o700, true},
+		{"reported mode replaced by nothing", data.NodeTypeFile, 0x313, denyOnlyACL, 0, 0o777, 0, true},
+		{"special bits kept", data.NodeTypeDir, 0x253, readOnlyACL, 0, os.ModeDir | os.ModeSetgid | os.ModeSticky, os.ModeDir | os.ModeSetgid | os.ModeSticky | 0o500, true},
+		{"linux mode", data.NodeTypeFile, 0x013, synoSharedFolderACL, 0, 0, 0, false},
+		{"linux mode 0640", data.NodeTypeFile, 0x013, "", 0, 0o640, 0o640, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := installFakeSyno(t)
@@ -482,7 +506,7 @@ func TestSynologyFillMode(t *testing.T) {
 			fake.setACL(path, tc.mask, tc.acl)
 
 			var w warnings
-			node := &data.Node{Type: tc.nodeType, Mode: tc.mode}
+			node := &data.Node{Type: tc.nodeType, Mode: tc.mode, GID: tc.gid}
 			rtest.OK(t, nodeFillSynology(node, path, w.warnf))
 			rtest.Equals(t, tc.want, node.Mode)
 			rtest.Equals(t, 0, len(w))
@@ -522,7 +546,7 @@ func TestSynologyFillMode(t *testing.T) {
 		node, err := meta.ToNode(false, w.warnf)
 		rtest.OK(t, err)
 		rtest.OK(t, meta.Close())
-		rtest.Equals(t, os.FileMode(0o740), node.Mode)
+		rtest.Equals(t, os.FileMode(0o700), node.Mode)
 		rtest.Equals(t, "768", string(node.GenericAttributes[data.TypeSynologyArchiveBits]))
 		rtest.Equals(t, 0, len(w))
 	})
@@ -532,31 +556,126 @@ func TestSynologyFillMode(t *testing.T) {
 // stat reports it, the archive bits are still recorded and the backup says so:
 // once per path for a read error, once per run for an unknown layout.
 func TestSynologyFillModeErrors(t *testing.T) {
+	fill := func(t *testing.T, fake *fakeSyno, acl string, w *warnings) {
+		t.Helper()
+		path := synoTestFile(t, 0o600)
+		fake.setACL(path, 0x313, acl)
+		node := &data.Node{Type: data.NodeTypeFile, Mode: 0o640}
+		rtest.OK(t, nodeFillSynology(node, path, w.warnf))
+		rtest.Equals(t, os.FileMode(0o640), node.Mode)
+		rtest.Equals(t, "768", string(node.GenericAttributes[data.TypeSynologyArchiveBits]))
+	}
+
 	t.Run("getxattr", func(t *testing.T) {
 		fake := installFakeSyno(t)
 		fake.getxattrErr = unix.EIO
 		var w warnings
-		for i := 0; i < 2; i++ {
-			path := synoTestFile(t, 0o600)
-			fake.setACL(path, 0x313, synoSharedFolderACL)
-			node := &data.Node{Type: data.NodeTypeFile}
-			rtest.OK(t, nodeFillSynology(node, path, w.warnf))
-			rtest.Equals(t, os.FileMode(0), node.Mode)
-			rtest.Equals(t, "768", string(node.GenericAttributes[data.TypeSynologyArchiveBits]))
-		}
+		fill(t, fake, synoSharedFolderACL, &w)
+		fill(t, fake, synoSharedFolderACL, &w)
 		rtest.Equals(t, 2, len(w))
 	})
 
 	t.Run("unknown layout", func(t *testing.T) {
 		fake := installFakeSyno(t)
 		var w warnings
-		for i := 0; i < 2; i++ {
-			path := synoTestFile(t, 0o600)
-			fake.setACL(path, 0x313, "02"+synoSharedFolderACL[2:])
-			node := &data.Node{Type: data.NodeTypeFile}
-			rtest.OK(t, nodeFillSynology(node, path, w.warnf))
-			rtest.Equals(t, os.FileMode(0), node.Mode)
-			rtest.Equals(t, "768", string(node.GenericAttributes[data.TypeSynologyArchiveBits]))
+		fill(t, fake, "02"+synoSharedFolderACL[2:], &w)
+		fill(t, fake, "02"+synoSharedFolderACL[2:], &w)
+		rtest.Equals(t, 1, len(w))
+	})
+}
+
+// T8c: a folder lists the entries its parent keeps to itself like the ones
+// its parent hands down without propagation; the parent's own entries tell
+// which. Backup builds a folder's node before its children's, so the parent's
+// entries are at hand and nothing more is read. Only a folder whose parent
+// was not built, the top of a backup, has them read, once.
+func TestSynologyFillModeParent(t *testing.T) {
+	const (
+		// uid 61001 rwx without inherit mode, gid 62001 r-x and everyone --x for files and folders, all from one level up
+		child = "0100000006000000070000000000000049ee0000010000000a000000050000000600000031f2000001000000120000000100000006000000ffffffff01000000"
+		// the same three as the parent's own entries: the first one "this folder only", then "no propagation"
+		thisFolder  = "0100000006000000070000000000000049ee0000000000000a000000050000000600000031f2000000000000120000000100000006000000ffffffff00000000"
+		noPropagate = "0100000006000000070000000e00000049ee0000000000000a000000050000000600000031f2000000000000120000000100000006000000ffffffff00000000"
+		otherUser   = "010000000600000007000000000000004aee000000000000"
+	)
+	effective := "getxattr " + synoACLEffectiveXattr
+	own := "getxattr " + synoACLXattr
+
+	setup := func(t *testing.T, parentACL string) (fake *fakeSyno, parent string, children []string) {
+		t.Helper()
+		fake = installFakeSyno(t)
+		parent = synoTestDir(t)
+		fake.setACL(parent, 0x313, parentACL)
+		fake.setOwnACL(parent, parentACL)
+		for _, name := range []string{"a", "b"} {
+			path := filepath.Join(parent, name)
+			rtest.OK(t, os.Mkdir(path, 0o700))
+			fake.setACL(path, 0x253, child)
+			children = append(children, path)
+		}
+		return fake, parent, children
+	}
+	fill := func(t *testing.T, path string, w *warnings) os.FileMode {
+		t.Helper()
+		node := &data.Node{Type: data.NodeTypeDir, Mode: os.ModeDir | 0o111}
+		rtest.OK(t, nodeFillSynology(node, path, w.warnf))
+		return node.Mode.Perm()
+	}
+
+	for _, tc := range []struct {
+		name      string
+		parentACL string
+		want      os.FileMode
+	}{
+		{"kept by the parent", thisFolder, 0o511},
+		{"handed down", noPropagate, 0o711},
+	} {
+		t.Run(tc.name+", parent first", func(t *testing.T) {
+			fake, parent, children := setup(t, tc.parentACL)
+			var w warnings
+			rtest.Equals(t, os.FileMode(0o711), fill(t, parent, &w))
+			for _, path := range children {
+				rtest.Equals(t, tc.want, fill(t, path, &w))
+			}
+			rtest.Equals(t, []string{"lstat", effective, "lstat", effective, "lstat", effective}, fake.calls)
+			rtest.Equals(t, 0, len(w))
+		})
+
+		t.Run(tc.name+", parent not built", func(t *testing.T) {
+			fake, _, children := setup(t, tc.parentACL)
+			var w warnings
+			for _, path := range children {
+				rtest.Equals(t, tc.want, fill(t, path, &w))
+			}
+			rtest.Equals(t, []string{"lstat", effective, own, "lstat", effective}, fake.calls)
+			rtest.Equals(t, 0, len(w))
+		})
+	}
+
+	t.Run("a file needs no parent", func(t *testing.T) {
+		fake, _, children := setup(t, thisFolder)
+		var w warnings
+		node := &data.Node{Type: data.NodeTypeFile}
+		rtest.OK(t, nodeFillSynology(node, children[0], w.warnf))
+		rtest.Equals(t, os.FileMode(0o711), node.Mode)
+		rtest.Equals(t, []string{"lstat", effective}, fake.calls)
+	})
+
+	t.Run("parent unreadable", func(t *testing.T) {
+		fake, _, children := setup(t, thisFolder)
+		fake.getxattrOwnErr = unix.EIO
+		var w warnings
+		for _, path := range children {
+			rtest.Equals(t, os.FileMode(0o111), fill(t, path, &w))
+		}
+		rtest.Equals(t, 2, len(w))
+	})
+
+	t.Run("not an entry of the parent", func(t *testing.T) {
+		_, _, children := setup(t, otherUser)
+		var w warnings
+		for _, path := range children {
+			rtest.Equals(t, os.FileMode(0o111), fill(t, path, &w))
 		}
 		rtest.Equals(t, 1, len(w))
 	})
