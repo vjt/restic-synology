@@ -2,20 +2,30 @@
 
 # About this fork
 
-This is restic with one patch for Synology DSM: **a restore brings back DSM's ACLs.**
+This is restic with one patch for Synology DSM: **a restore brings back DSM's ACLs, and a restore anywhere else gives
+a tree its owner can open.**
 
 On DSM, a `chmod` clears a path's ACL and deletes its `system.syno_acl_self` attribute. Upstream restic sets the file
 mode last when it restores, so every restored path ends up in Linux mode without its DSM ACL, and a restore in place
 can lock users out of a shared folder. This build records the ACL bits of DSM's archive bits at backup and, at
 restore, writes `system.syno_acl_self` back after the `chmod` and sets those bits again.
 
+A path with a DSM ACL has no mode of its own: `stat` reports what the kernel computes from the ACL, which is `000` for
+a shared folder that names other users and groups, and for everything that inherits from it. Restored without DSM
+ACLs, such a tree is closed to its own owner, and `restore --verify` fails on it. Since `v0.20.0-syno.2` the backup
+reads the ACL the kernel applies to each such path, inherited entries included, and adds to the owner bits of the
+stored mode what the ACL allows to at least one of the users and groups it names: `000` becomes `0700` for a
+read/write folder, `0500` for a read-only one, and stays `000` when the ACL allows nothing. The group and other bits
+are stored as the kernel reports them. Any restic then restores a usable tree; on DSM this build writes the ACL after
+the mode, and the ACL decides again. Snapshots taken by earlier versions keep the mode they have.
+
 - It is built for [syno-restic](https://github.com/vjt/syno-restic), a DSM package that backs up a Synology NAS with
   restic. syno-restic downloads this fork's release binaries and pins their digests.
 - Releases: [`v0.20.0-syno.1`](https://github.com/vjt/restic-synology/releases/tag/v0.20.0-syno.1) and later,
   linux/amd64 and linux/arm64. Each release is upstream's release tag plus the commits on branch `synology`, built
   with the `synology` build tag. `restic self-update` is not available in these builds.
-- The repository format is unchanged. Upstream restic reads these snapshots and restores the data, but not the DSM
-  ACLs. On a kernel that is not DSM's, this build behaves like upstream restic.
+- The repository format is unchanged. Upstream restic reads these snapshots and restores the data and the stored
+  modes, but not the DSM ACLs. On a kernel that is not DSM's, this build behaves like upstream restic.
 - linux/amd64 is tested end to end on DSM 7.2. linux/arm64 is built from Synology's GPL kernel source and not yet
   tested on hardware.
 - Branch `master` mirrors upstream. The release notes have the details.

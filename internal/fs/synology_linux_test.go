@@ -26,15 +26,21 @@ type fakeSyno struct {
 	// modes holds the permission bits of the path when setxattr or overwrite ran.
 	modes  []os.FileMode
 	xattrs map[string][]byte
+	// acls holds the value of system.syno_acl_inherit per inode.
+	acls map[uint64][]byte
+	// projected, when set, is the mode DSM computes from the ACL of the test
+	// path and reports while the path is in ACL mode, see overwrite.
+	projected *os.FileMode
 
-	lstatErr, fstatErr, overwriteErr, setxattrErr error
+	lstatErr, fstatErr, overwriteErr, setxattrErr, getxattrErr error
 }
 
 func installFakeSyno(t *testing.T) *fakeSyno {
 	t.Helper()
-	f := &fakeSyno{t: t, masks: map[uint64]uint32{}, xattrs: map[string][]byte{}}
+	f := &fakeSyno{t: t, masks: map[uint64]uint32{}, xattrs: map[string][]byte{},
+		acls: map[uint64][]byte{}}
 	oldSys, oldState := synoSys, synoState
-	synoSys = synoSyscalls{lstat: f.lstat, fstat: f.fstat, overwrite: f.overwrite, setxattr: f.setxattr}
+	synoSys = synoSyscalls{lstat: f.lstat, fstat: f.fstat, overwrite: f.overwrite, setxattr: f.setxattr, getxattr: f.getxattr}
 	synoState = &synoProcessState{}
 	t.Cleanup(func() { synoSys, synoState = oldSys, oldState })
 	return f
@@ -84,7 +90,34 @@ func (f *fakeSyno) overwrite(fd int, mask uint32) error {
 		return f.overwriteErr
 	}
 	f.masks[st.Ino] = mask
+	if f.projected != nil && mask&synoACLSupport != 0 {
+		// DSM reports the mode it computes from the ACL, whatever was set with
+		// chmod before. The fake has no stat of its own, so it sets that mode.
+		rtest.OK(f.t, unix.Fchmod(fd, uint32(*f.projected)))
+	}
 	return nil
+}
+
+func (f *fakeSyno) getxattr(path, name string) ([]byte, error) {
+	f.calls = append(f.calls, "getxattr "+name)
+	if f.getxattrErr != nil {
+		return nil, f.getxattrErr
+	}
+	return f.acls[f.lstatInode(path).Ino], nil
+}
+
+func (f *fakeSyno) setACL(path string, mask uint32, acl string) {
+	f.setMask(path, mask)
+	f.acls[f.lstatInode(path).Ino] = synoTestACL(f.t, acl)
+}
+
+// aclInForce reports whether path is still as the last overwrite left it: in
+// ACL mode, with the mode DSM computes from the ACL. On DSM a chmod after the
+// ACL was written puts the path back in Linux mode; here it shows as a mode
+// that is not the projected one.
+func (f *fakeSyno) aclInForce(path string) bool {
+	st := f.lstatInode(path)
+	return f.masks[st.Ino]&synoACLSupport != 0 && os.FileMode(st.Mode&0o7777) == *f.projected
 }
 
 func (f *fakeSyno) setxattr(path, name string, value []byte) error {
@@ -318,6 +351,12 @@ func TestSynologyFill(t *testing.T) {
 	}
 	rtest.Equals(t, 0, len(w))
 
+	rtest.Equals(t, []string{
+		"lstat", "getxattr " + synoACLEffectiveXattr,
+		"lstat", "getxattr " + synoACLEffectiveXattr,
+		"lstat",
+	}, fake.calls)
+
 	calls := len(fake.calls)
 	link := filepath.Join(t.TempDir(), "link")
 	rtest.OK(t, os.Symlink(file, link))
@@ -399,4 +438,168 @@ func TestSynologyRestoreErrors(t *testing.T) {
 		rtest.OK(t, NodeRestoreMetadata(node, path, nil, selectAll, false))
 		rtest.Equals(t, calls, len(fake.calls))
 	})
+}
+
+// The ACL of a DSM shared folder: one user denied everything, a user and a
+// group allowed to read and write. Neither is the owner: stat reports 000.
+const synoSharedFolderACL = "0100000005000000cf7f0000060000004aee00000000000006000000cf3700000600000049ee0000000000000a000000cf3700000600000031f2000000000000"
+
+// T8: backup stores a usable mode for a path in ACL mode: the owner bits gain
+// what the ACL allows to at least one principal. Nothing else changes, and a
+// path in Linux mode keeps the mode it has.
+func TestSynologyFillMode(t *testing.T) {
+	const (
+		readOnlyACL = "0100000006000000c50100000000000049ee0000000000000a000000c50100000000000031f2000000000000"
+		denyOnlyACL = "0100000005000000cf7f00000000000049ee000000000000"
+		// everyone may traverse, the owner has everything: stat reports 0711
+		homesACL = "0100000005000000cf7f0000060000004aee000000000000120000000100000006000000ffffffff0000000022000000cf7f000006000000ffffffff00000000"
+		// inherited by a file from the shared folder above
+		inheritedACL = "0100000005000000cf7f0000000000004aee00000100000006000000cf3700000000000049ee0000010000000a000000cf3700000000000031f2000001000000"
+	)
+	for _, tc := range []struct {
+		name     string
+		nodeType data.NodeType
+		mask     uint32
+		acl      string
+		mode     os.FileMode // as stat reports it
+		want     os.FileMode
+		getxattr bool
+	}{
+		{"shared folder", data.NodeTypeDir, 0x313, synoSharedFolderACL, os.ModeDir, os.ModeDir | 0o700, true},
+		{"inherited", data.NodeTypeFile, 0x253, inheritedACL, 0, 0o700, true},
+		{"read only", data.NodeTypeFile, 0x313, readOnlyACL, 0, 0o500, true},
+		{"deny only", data.NodeTypeFile, 0x313, denyOnlyACL, 0, 0, true},
+		{"no entries", data.NodeTypeDir, 0x213, "", os.ModeDir, os.ModeDir, true},
+		{"homes", data.NodeTypeDir, 0x313, homesACL, os.ModeDir | 0o711, os.ModeDir | 0o711, true},
+		{"group and other kept", data.NodeTypeFile, 0x253, readOnlyACL, 0o044, 0o544, true},
+		{"special bits kept", data.NodeTypeDir, 0x253, readOnlyACL, os.ModeDir | os.ModeSetgid | os.ModeSticky, os.ModeDir | os.ModeSetgid | os.ModeSticky | 0o500, true},
+		{"linux mode", data.NodeTypeFile, 0x013, synoSharedFolderACL, 0, 0, false},
+		{"linux mode 0640", data.NodeTypeFile, 0x013, "", 0o640, 0o640, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := installFakeSyno(t)
+			path := synoTestFile(t, 0o600)
+			fake.setACL(path, tc.mask, tc.acl)
+
+			var w warnings
+			node := &data.Node{Type: tc.nodeType, Mode: tc.mode}
+			rtest.OK(t, nodeFillSynology(node, path, w.warnf))
+			rtest.Equals(t, tc.want, node.Mode)
+			rtest.Equals(t, 0, len(w))
+
+			calls := []string{"lstat"}
+			if tc.getxattr {
+				calls = append(calls, "getxattr "+synoACLEffectiveXattr)
+			}
+			rtest.Equals(t, calls, fake.calls)
+			_, recorded := node.GenericAttributes[data.TypeSynologyArchiveBits]
+			rtest.Equals(t, tc.mask&synoACLBits != 0, recorded)
+		})
+	}
+
+	t.Run("owner entry", func(t *testing.T) {
+		// "owner: deny write", then "uid 61001: allow everything": what the
+		// user gets depends on who owns the path.
+		const acl = "01000000210000000200000000000000ffffffff0000000006000000070000000000000049ee000000000000"
+		for uid, want := range map[uint32]os.FileMode{61001: 0o500, 61003: 0o700} {
+			fake := installFakeSyno(t)
+			path := synoTestFile(t, 0o600)
+			fake.setACL(path, 0x313, acl)
+			node := &data.Node{Type: data.NodeTypeFile, UID: uid}
+			rtest.OK(t, nodeFillSynology(node, path, nil))
+			rtest.Equals(t, want, node.Mode)
+		}
+	})
+
+	t.Run("through ToNode", func(t *testing.T) {
+		fake := installFakeSyno(t)
+		path := synoTestFile(t, 0o640)
+		fake.setACL(path, 0x313, synoSharedFolderACL)
+
+		meta, err := NewLocal().OpenFile(path, O_NOFOLLOW, true)
+		rtest.OK(t, err)
+		var w warnings
+		node, err := meta.ToNode(false, w.warnf)
+		rtest.OK(t, err)
+		rtest.OK(t, meta.Close())
+		rtest.Equals(t, os.FileMode(0o740), node.Mode)
+		rtest.Equals(t, "768", string(node.GenericAttributes[data.TypeSynologyArchiveBits]))
+		rtest.Equals(t, 0, len(w))
+	})
+}
+
+// T8b: when the ACL can not be read or is not understood the mode stays as
+// stat reports it, the archive bits are still recorded and the backup says so:
+// once per path for a read error, once per run for an unknown layout.
+func TestSynologyFillModeErrors(t *testing.T) {
+	t.Run("getxattr", func(t *testing.T) {
+		fake := installFakeSyno(t)
+		fake.getxattrErr = unix.EIO
+		var w warnings
+		for i := 0; i < 2; i++ {
+			path := synoTestFile(t, 0o600)
+			fake.setACL(path, 0x313, synoSharedFolderACL)
+			node := &data.Node{Type: data.NodeTypeFile}
+			rtest.OK(t, nodeFillSynology(node, path, w.warnf))
+			rtest.Equals(t, os.FileMode(0), node.Mode)
+			rtest.Equals(t, "768", string(node.GenericAttributes[data.TypeSynologyArchiveBits]))
+		}
+		rtest.Equals(t, 2, len(w))
+	})
+
+	t.Run("unknown layout", func(t *testing.T) {
+		fake := installFakeSyno(t)
+		var w warnings
+		for i := 0; i < 2; i++ {
+			path := synoTestFile(t, 0o600)
+			fake.setACL(path, 0x313, "02"+synoSharedFolderACL[2:])
+			node := &data.Node{Type: data.NodeTypeFile}
+			rtest.OK(t, nodeFillSynology(node, path, w.warnf))
+			rtest.Equals(t, os.FileMode(0), node.Mode)
+			rtest.Equals(t, "768", string(node.GenericAttributes[data.TypeSynologyArchiveBits]))
+		}
+		rtest.Equals(t, 1, len(w))
+	})
+}
+
+// T9: the mode stored for a path in ACL mode is derived from its ACL (T8). On
+// DSM the restore applies it with chmod and puts the ACL back after it, so
+// the path ends up as its ACL says: in ACL mode, with the mode DSM computes
+// from the ACL and not with the stored one.
+func TestSynologyRestoreDerivedMode(t *testing.T) {
+	for _, nodeType := range []data.NodeType{data.NodeTypeFile, data.NodeTypeDir} {
+		t.Run(string(nodeType), func(t *testing.T) {
+			fake := installFakeSyno(t)
+			var path string
+			if nodeType == data.NodeTypeFile {
+				path = synoTestFile(t, 0o600)
+			} else {
+				path = synoTestDir(t)
+				rtest.OK(t, os.Chmod(path, 0o750))
+			}
+			fake.setMask(path, 0x013)
+			// stat said 000 at backup, and backup stored 0700.
+			projected := os.FileMode(0)
+			fake.projected = &projected
+			node := synoNode(t, nodeType, "768", true)
+			node.Mode = node.Mode&os.ModeType | 0o700
+
+			var w warnings
+			rtest.OK(t, NodeRestoreMetadata(node, path, w.warn, selectAll, false))
+			rtest.Equals(t, 0, len(w))
+
+			// chmod ran before the ACL was written: both calls saw the stored mode.
+			rtest.Equals(t, []string{"fstat", "setxattr " + synoACLXattr, "overwrite 0x313"}, fake.calls)
+			rtest.Equals(t, []os.FileMode{0o700, 0o700}, fake.modes)
+
+			// Nothing changed the mode after that: the ACL is in force and decides.
+			rtest.Assert(t, fake.aclInForce(path), "the ACL is not in force after the restore")
+			fi, err := os.Lstat(path)
+			rtest.OK(t, err)
+			rtest.Equals(t, projected, fi.Mode().Perm())
+			rtest.Equals(t, uint32(0x313), fake.mask(path))
+			rtest.Equals(t, testACL, fake.xattrs[path])
+			rtest.Equals(t, node.ModTime, fi.ModTime())
+		})
+	}
 }
