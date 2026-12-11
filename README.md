@@ -13,11 +13,13 @@ restore, writes `system.syno_acl_self` back after the `chmod` and sets those bit
 A path with a DSM ACL has no mode of its own: `stat` reports what the kernel computes from the ACL, which is `000` for
 a shared folder that names other users and groups, and for everything that inherits from it. Restored without DSM
 ACLs, such a tree is closed to its own owner, and `restore --verify` fails on it. Since `v0.20.0-syno.2` the backup
-reads the ACL the kernel applies to each such path, inherited entries included, and adds to the owner bits of the
-stored mode what the ACL allows to at least one of the users and groups it names: `000` becomes `0700` for a
-read/write folder, `0500` for a read-only one, and stays `000` when the ACL allows nothing. The group and other bits
-are stored as the kernel reports them. Any restic then restores a usable tree; on DSM this build writes the ACL after
-the mode, and the ACL decides again. Snapshots taken by earlier versions keep the mode they have.
+reads the ACL the kernel applies to each such path, inherited entries included, and stores a mode that says what
+the ACL allows: the owner bits what at least one of the users and groups it names gets, the group bits what the
+owning group gets, the other bits what everyone gets. `000` becomes `0700` for a read/write folder, `0500` for a
+read-only one, and stays `000` when the ACL allows nothing. Any restic then restores a usable tree; on DSM this
+build writes the ACL after the mode, and the ACL decides again. Snapshots taken by earlier versions keep the mode
+they have. (`v0.20.0-syno.2` stored the group and other bits as the kernel reports them, which is too much for an
+ACL that names root, and counted for a folder the entries its parent folders keep to themselves.)
 
 - It is built for [syno-restic](https://github.com/vjt/syno-restic), a DSM package that backs up a Synology NAS with
   restic. syno-restic downloads this fork's release binaries and pins their digests.
