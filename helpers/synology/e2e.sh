@@ -17,7 +17,9 @@
 #
 # Checks:
 #   E1  backup records synology.archive_bits (the ACL group, 0x3e0, of the DSM
-#       archive bits) on files and dirs in ACL mode only
+#       archive bits) on files and dirs in ACL mode only; it stores the mode
+#       stat reports for paths in Linux mode, and for paths in ACL mode the
+#       mode it derives from the ACL, which differs for at least one of them
 #   E2  restore into a folder of the share: ACL, archive bits, mode, owner and
 #       mtime of every path identical to the source, share root included
 #   E3  in-place restore over a tree put in Linux mode by chmod, share root
@@ -199,12 +201,34 @@ expected_bits() {
 	echo "$v"
 }
 
-# check_tree compares the attribute of every node below the snapshot path $1
-# (live copy at $2) with the live archive bits.
+# NODES is the jq filter that prints name, type, recorded archive bits and
+# stored permission bits of every node of a tree.
+NODES='.nodes[] | [.name, .type, (.generic_attributes["synology.archive_bits"] // "-" | tostring), ((.mode // 0) % 512 | tostring)] | @tsv'
+
+# check_mode compares the stored permission bits $4 of the file or dir node $1
+# (type $3, live copy at $2, expected archive bits $5) with the mode stat
+# reports. For a path in Linux mode they must be the same. For a path in ACL
+# mode stat reports what DSM computes from the ACL, and restic stores the mode
+# it derives from the ACL itself.
+check_mode() {
+	local path=$1 live=$2 type=$3 stored=$4 want=$5 reported
+	case $type in file | dir) ;; *) return 0 ;; esac
+	reported=$(($(stat -c '0%a' "$live") & 0777))
+	if [ "$want" = - ]; then
+		[ "$stored" -eq "$reported" ] || printf 'BAD  %s mode %04o, stat reports %04o\n' "$path" "$stored" "$reported"
+	elif [ "$stored" -eq "$reported" ]; then
+		printf 'mode %s %04o, as stat reports\n' "$path" "$stored"
+	else
+		printf 'mode %s %04o derived, stat reports %04o\n' "$path" "$stored" "$reported"
+	fi
+}
+
+# check_tree compares the attribute and the mode of every node below the
+# snapshot path $1 (live copy at $2) with the live archive bits and mode.
 check_tree() {
-	local tree=$1 live=$2 name type got want
-	"$FORK" cat tree "$SNAP:$tree" | jq -r '.nodes[] | [.name, .type, (.generic_attributes["synology.archive_bits"] // "-" | tostring)] | @tsv' |
-		while IFS=$'\t' read -r name type got; do
+	local tree=$1 live=$2 name type got mode want
+	"$FORK" cat tree "$SNAP:$tree" | jq -r "$NODES" |
+		while IFS=$'\t' read -r name type got mode; do
 			case $type in
 			file | dir) want=$(expected_bits "$live/$name") ;;
 			*) want= ;;
@@ -215,6 +239,7 @@ check_tree() {
 			else
 				echo "BAD  $tree/$name $type got $got want $want"
 			fi
+			check_mode "$tree/$name" "$live/$name" "$type" "$mode" "$want"
 			if [ "$type" = dir ]; then
 				check_tree "$tree/$name" "$live/$name"
 			fi
@@ -237,18 +262,21 @@ SNAP=$("$FORK" snapshots --json | jq -r '.[-1].id')
 
 # E1
 {
-	"$FORK" cat tree "$SNAP" | jq -r '.nodes[] | [.name, .type, (.generic_attributes["synology.archive_bits"] // "-" | tostring)] | @tsv' |
-		while IFS=$'\t' read -r name type got; do
+	"$FORK" cat tree "$SNAP" | jq -r "$NODES" |
+		while IFS=$'\t' read -r name type got mode; do
 			want=$(expected_bits "$SHARE")
 			[ -n "$want" ] || want=-
 			if [ "$got" = "$want" ]; then echo "ok   $name $type $got"; else echo "BAD  $name $type got $got want $want"; fi
+			check_mode "$name" "$SHARE" "$type" "$mode" "$want"
 		done
 	check_tree "$NAME" "$SHARE"
 } >"$WORKDIR/e1.log"
 if grep -q '^BAD' "$WORKDIR/e1.log" || ! grep -q '^ok' "$WORKDIR/e1.log"; then
-	fail "E1 attributes in the snapshot, see $WORKDIR/e1.log"
+	fail "E1 attributes and modes in the snapshot, see $WORKDIR/e1.log"
+elif ! grep -q '^mode .* derived, ' "$WORKDIR/e1.log"; then
+	fail "E1 no path in ACL mode has a stored mode other than the one stat reports, see $WORKDIR/e1.log"
 else
-	pass "E1 attributes in the snapshot ($(grep -c '^ok' "$WORKDIR/e1.log") nodes)"
+	pass "E1 attributes and modes in the snapshot ($(grep -c '^ok' "$WORKDIR/e1.log") nodes, $(grep -c '^mode .* derived, ' "$WORKDIR/e1.log") with a mode derived from the ACL)"
 fi
 
 # compare_restore NAME TARGET: TARGET holds a restored copy of the share.
