@@ -102,36 +102,50 @@ func TestSynologyDSMDerivedMode(t *testing.T) {
 	rtest.OK(t, os.WriteFile(inheritedFile, []byte("content"), 0o600))
 	inheritedDir := filepath.Join(share, "dir")
 	rtest.OK(t, os.Mkdir(inheritedDir, 0o700))
+	// Owned by a group the ACL names.
+	groupFile := filepath.Join(share, "group")
+	rtest.OK(t, os.WriteFile(groupFile, []byte("content"), 0o600))
+	rtest.OK(t, os.Lchown(groupFile, 0, 62001))
 
 	ownFile := filepath.Join(base, "own")
 	rtest.OK(t, os.WriteFile(ownFile, []byte("content"), 0o600))
 	synoDSMSetACL(t, ownFile, acl, synoACLSupport|synoACLExist)
+
+	// "uid 0: everything": stat reports rwx for everybody, and nobody else gets in.
+	rootFile := filepath.Join(base, "root")
+	rtest.OK(t, os.WriteFile(rootFile, []byte("content"), 0o600))
+	rtest.OK(t, os.Lchown(rootFile, 61001, 62002))
+	synoDSMSetACL(t, rootFile, synoTestACL(t, "0100000006000000cf7f0000000000000000000000000000"), synoACLSupport|synoACLExist)
 
 	linuxFile := filepath.Join(base, "linux")
 	rtest.OK(t, os.WriteFile(linuxFile, []byte("content"), 0o600))
 	rtest.OK(t, os.Chmod(linuxFile, 0o640))
 
 	for _, tc := range []struct {
-		name string
-		path string
-		bits uint32
-		own  bool
+		name          string
+		path          string
+		bits          uint32
+		own           bool
+		kernel, want  os.FileMode
+		kernelDiffers bool
 	}{
-		{"inherited file", inheritedFile, synoACLSupport | 0x40, false},
-		{"inherited dir", inheritedDir, synoACLSupport | 0x40, false},
-		{"own entries", ownFile, synoACLSupport | synoACLExist, true},
+		{"inherited file", inheritedFile, synoACLSupport | 0x40, false, 0, 0o700, false},
+		{"inherited dir", inheritedDir, synoACLSupport | 0x40, false, 0, 0o700, false},
+		{"owning group", groupFile, synoACLSupport | 0x40, false, 0o770, 0o770, false},
+		{"own entries", ownFile, synoACLSupport | synoACLExist, true, 0, 0o700, false},
+		{"root entry", rootFile, synoACLSupport | synoACLExist, true, 0o777, 0o700, true},
 		// Last: the chmod on the folder changes what the paths above inherit.
-		{"folder", share, synoACLSupport | synoACLExist, true},
+		{"folder", share, synoACLSupport | synoACLExist, true, 0, 0o700, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := synoDSMRead(t, tc.path)
-			rtest.Equals(t, os.FileMode(0), before.mode)
+			rtest.Equals(t, tc.kernel, before.mode)
 			rtest.Equals(t, tc.bits, before.bits)
-			rtest.Equals(t, tc.own, before.own == string(acl))
-			rtest.Assert(t, len(before.effective) == len(acl), "effective ACL: %q", before.effective)
+			rtest.Equals(t, tc.own, len(before.own) > 0 && before.own == before.effective)
 
 			node := synoDSMNode(t, tc.path)
-			rtest.Equals(t, os.FileMode(0o700), node.Mode.Perm())
+			rtest.Equals(t, tc.want, node.Mode.Perm())
+			rtest.Equals(t, tc.kernelDiffers, node.Mode.Perm()&0o077 != before.mode&0o077)
 
 			rtest.OK(t, os.Chmod(tc.path, 0o755))
 			damaged := synoDSMRead(t, tc.path)
@@ -158,4 +172,70 @@ func TestSynologyDSMDerivedMode(t *testing.T) {
 		rtest.OK(t, NodeRestoreMetadata(node, linuxFile, nil, selectAll, false))
 		rtest.Equals(t, before, synoDSMRead(t, linuxFile))
 	})
+}
+
+// D2: on DSM itself. A folder lists an entry its parent keeps to itself and
+// one its parent hands down without propagation in the same way, and the
+// kernel applies only the second. With an entry for everyone the mode stat
+// reports shows which one it applied: the stored group and other bits must be
+// those, whether the node of the parent was built before or not.
+func TestSynologyDSMParentEntries(t *testing.T) {
+	const (
+		user        = "06000000070000000600000049ee000000000000" // uid 61001: rwx, files and folders
+		thisFolder  = "120000000500000000000000ffffffff00000000" // everyone: r-x, this folder only
+		noPropagate = "12000000050000000e000000ffffffff00000000" // everyone: r-x, files and folders, no propagation
+	)
+	base := synoDSMTestDir(t)
+	oldState := synoState
+	t.Cleanup(func() { synoState = oldState })
+
+	type folder struct {
+		path         string
+		kernel, want os.FileMode
+	}
+	var parents, below []folder
+	for name, entry := range map[string]string{"kept": thisFolder, "handed-down": noPropagate} {
+		parent := filepath.Join(base, name)
+		rtest.OK(t, os.Mkdir(parent, 0o755))
+		synoDSMSetACL(t, parent, synoTestACL(t, "01000000"+user+entry), synoACLSupport|synoACLExist)
+		rtest.OK(t, os.MkdirAll(filepath.Join(parent, "sub", "sub2"), 0o700))
+		rtest.OK(t, os.WriteFile(filepath.Join(parent, "file"), []byte("content"), 0o600))
+
+		// The entry for everyone applies to the folder itself either way, and
+		// one level down only when it is handed down. A file is not a folder:
+		// it gets what is for files.
+		child := os.FileMode(0)
+		if entry == noPropagate {
+			child = 0o055
+		}
+		parents = append(parents, folder{parent, 0o055, 0o755})
+		below = append(below,
+			folder{filepath.Join(parent, "sub"), child, 0o700 | child},
+			folder{filepath.Join(parent, "sub", "sub2"), 0, 0o700},
+			folder{filepath.Join(parent, "file"), child, 0o700 | child},
+		)
+	}
+
+	for _, parentFirst := range []bool{true, false} {
+		name := "parent not built"
+		if parentFirst {
+			name = "parent first"
+		}
+		t.Run(name, func(t *testing.T) {
+			synoState = &synoProcessState{}
+			check := func(f folder) {
+				t.Helper()
+				rtest.Equals(t, f.kernel, synoDSMRead(t, f.path).mode&0o077)
+				rtest.Equals(t, f.want, synoDSMNode(t, f.path).Mode.Perm())
+			}
+			if parentFirst {
+				for _, f := range parents {
+					check(f)
+				}
+			}
+			for _, f := range below {
+				check(f)
+			}
+		})
+	}
 }
