@@ -1,3 +1,5 @@
+![restic-synology](docs/cover.jpg)
+
 # About this fork
 
 This is restic with one patch for Synology DSM: **a restore brings back DSM's ACLs.**
