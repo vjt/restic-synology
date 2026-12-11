@@ -9,6 +9,12 @@ package fs
 // chmod, leaves every path in Linux mode. This file records the ACL group at
 // backup and puts the ACL back after the chmod at restore.
 //
+// The mode that stat reports for a path in ACL mode is computed by the kernel
+// from the ACL and is often 000. Backup stores a mode whose owner bits also
+// hold what the ACL allows (synology_acl_linux.go), so that a restore without
+// DSM ACLs gives a tree its owner can use. On DSM the ACL is written after
+// that mode and replaces it.
+//
 // Synology does not document this interface. The calls, the struct layout and
 // the bit values below come from Synology's GPL kernel source
 // (include/uapi/linux/stat.h, fs/stat.c, fs/fcntl.c) and were measured on a
@@ -23,6 +29,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/pkg/xattr"
 	"github.com/restic/restic/internal/data"
 	"github.com/restic/restic/internal/debug"
 	"github.com/restic/restic/internal/errors"
@@ -68,6 +75,7 @@ type synoSyscalls struct {
 	fstat     func(fd int) (uint32, error)
 	overwrite func(fd int, mask uint32) error
 	setxattr  func(path, name string, value []byte) error
+	getxattr  func(path, name string) ([]byte, error)
 }
 
 var synoSys = synoSyscalls{
@@ -75,6 +83,8 @@ var synoSys = synoSyscalls{
 	fstat:     synoFstat,
 	overwrite: synoArchiveOverwrite,
 	setxattr:  setxattr,
+	// Not the getxattr of this package: it hides EOPNOTSUPP and ENODATA.
+	getxattr: xattr.LGet,
 }
 
 func synoLstat(path string) (uint32, error) {
@@ -113,6 +123,7 @@ type synoProcessState struct {
 	unavailable   atomic.Bool
 	warnNoKernel  sync.Once
 	warnNoSupport sync.Once
+	warnACLLayout sync.Once
 }
 
 var synoState = &synoProcessState{}
@@ -123,7 +134,8 @@ func synoHasACL(nodeType data.NodeType) bool {
 }
 
 // nodeFillSynology records the ACL group of the DSM archive bits of path in
-// the node. Paths in Linux mode get no attribute.
+// the node, and for a path in ACL mode a mode derived from its ACL. Paths in
+// Linux mode get no attribute and keep their mode.
 func nodeFillSynology(node *data.Node, path string, warnf func(format string, args ...any)) error {
 	state := synoState
 	if !synoHasACL(node.Type) || state.unavailable.Load() {
@@ -156,7 +168,31 @@ func nodeFillSynology(node *data.Node, path string, warnf func(format string, ar
 		node.GenericAttributes = make(map[data.GenericAttributeType]json.RawMessage)
 	}
 	node.GenericAttributes[data.TypeSynologyArchiveBits] = value
+
+	if bits&synoACLSupport != 0 {
+		state.fillMode(node, path, warnf)
+	}
 	return nil
+}
+
+// fillMode adds to the owner bits of the node what the ACL of path allows to
+// at least one of the principals it names. The group and other bits stay as
+// the kernel computed them, and so does the whole mode when the ACL can not
+// be read: that is what a build without this code stores.
+func (s *synoProcessState) fillMode(node *data.Node, path string, warnf func(format string, args ...any)) {
+	raw, err := synoSys.getxattr(path, synoACLEffectiveXattr)
+	if err != nil {
+		warnf("can not obtain the DSM ACL of %v, its mode is stored as %04o: %v", path, node.Mode.Perm(), err)
+		return
+	}
+	acl, err := parseSynoACL(raw)
+	if err != nil {
+		s.warnACLLayout.Do(func() {
+			warnf("DSM ACL not understood (first at %v: %v): the mode of paths in ACL mode is stored as the kernel reports it", path, err)
+		})
+		return
+	}
+	node.Mode |= os.FileMode(synoACLAnyAccess(acl, node.UID)) << 6
 }
 
 // nodeRestoreSynology puts back the DSM ACL recorded in the node. It must run
